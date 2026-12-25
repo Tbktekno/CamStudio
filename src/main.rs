@@ -13,6 +13,12 @@ fn c(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 extern "C" {
+    fn gtk_window_move(w: P, x: i32, y: i32);
+    fn gtk_window_set_accept_focus(w: P, b: i32);
+    fn gtk_widget_realize(w: P);
+    fn gtk_widget_get_window(w: P) -> P;
+    fn gdk_window_set_pass_through(w: P, b: i32);
+    fn gtk_widget_destroy(w: P);
     fn gtk_init(a: P, b: P);
     fn gtk_main();
     fn gtk_main_quit();
@@ -105,6 +111,8 @@ struct App {
     config: PathBuf,
     job: Option<Child>,
     parts: Vec<PathBuf>,
+    borders: Vec<P>,
+    last: Option<PathBuf>,
     output: PathBuf,
     start: Instant,
     elapsed: Duration,
@@ -148,6 +156,68 @@ type ResultT = Result<(), String>;
 fn err(e: std::io::Error) -> String {
     e.to_string()
 }
+fn verify(path: &std::path::Path, audio: bool) -> Result<String, String> {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height:format=duration",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(err)?;
+    let data = String::from_utf8_lossy(&probe.stdout);
+    let get = |key: &str| {
+        data.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or("")
+    };
+    let sec = get("duration=").parse::<f64>().unwrap_or_default();
+    if !probe.status.success()
+        || !data.contains("codec_type=video")
+        || (audio && !data.contains("codec_type=audio"))
+        || sec <= 0.0
+        || !sec.is_finite()
+    {
+        return Err(format!(
+            "Stream atau durasi tidak valid\n{data}\n{}",
+            String::from_utf8_lossy(&probe.stderr)
+        ));
+    }
+    let check = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=16:16",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .map_err(err)?;
+    if !check.status.success() || check.stdout.len() != 256 {
+        return Err(format!(
+            "Frame pertama gagal dibaca. {}",
+            String::from_utf8_lossy(&check.stderr)
+        ));
+    }
+    Ok(format!(
+        "{}×{} • {} • {sec:.1} dtk",
+        get("width="),
+        get("height="),
+        get("codec_name=")
+    ))
+}
 impl App {
     fn v(&self, i: usize) -> String {
         unsafe { self.fields[i].value() }
@@ -172,7 +242,7 @@ impl App {
         )
         .map_err(err)
     }
-    fn capture(&self, photo: bool) -> Result<Command, String> {
+    fn region(&self) -> Result<[u32; 8], String> {
         if std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland" {
             return Err("Pilih sesi X11 saat login".into());
         }
@@ -190,6 +260,61 @@ impl App {
         if w < 16 || h < 16 || x + w > sw || y + h > sh {
             return Err("Area di luar layar atau terlalu kecil".into());
         }
+
+        let (w, h) = (w & !1, h & !1);
+        // Reserve only the sides where the X11 screen has no room outside.
+        let inset = |space: u32| if self.yes(31) && space < 2 { 2 } else { 0 };
+        Ok([
+            x,
+            y,
+            w,
+            h,
+            inset(x),
+            inset(sw - x - w),
+            inset(y),
+            inset(sh - y - h),
+        ])
+    }
+    fn show_border(&mut self) -> ResultT {
+        if !self.yes(31) {
+            return Ok(());
+        }
+        let [x, y, w, h, l, r, t, b] = self.region()?.map(|n| n as i32);
+        let (left, right, top, bottom) = (x + l - 2, x + w - r, y + t - 2, y + h - b);
+        for (px, py, width, height) in [
+            (left, top, right - left + 2, 2),
+            (left, bottom, right - left + 2, 2),
+            (left, top, 2, bottom - top + 2),
+            (right, top, 2, bottom - top + 2),
+        ] {
+            unsafe {
+                let bar = gtk_window_new(1);
+                gtk_widget_set_name(bar, c("marker").as_ptr());
+                gtk_window_set_accept_focus(bar, 0);
+                gtk_window_set_keep_above(bar, 1);
+                gtk_widget_set_size_request(bar, width, height);
+                gtk_window_move(bar, px, py);
+                gtk_widget_realize(bar);
+                gdk_window_set_pass_through(gtk_widget_get_window(bar), 1);
+                gtk_widget_show_all(bar);
+                self.borders.push(bar);
+            }
+        }
+        Ok(())
+    }
+    fn capture(&self, photo: bool) -> Result<Command, String> {
+        let [x, y, w, h, mut l, mut r, mut t, mut b] = self.region()?;
+        if photo && self.job.is_none() {
+            (l, r, t, b) = (0, 0, 0, 0);
+        }
+        let (x, y) = (x + l, y + t);
+        let restore = if l + r + t + b > 0 {
+            format!(
+                "pad={w}:{h}:{l}:{t},fillborders=left={l}:right={r}:top={t}:bottom={b}:mode=smear"
+            )
+        } else {
+            "null".into()
+        };
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -197,7 +322,7 @@ impl App {
             "error",
             "-n",
             "-thread_queue_size",
-            "128",
+            "16",
             "-f",
             "x11grab",
             "-draw_mouse",
@@ -205,7 +330,7 @@ impl App {
             "-framerate",
             &self.v(6),
             "-video_size",
-            &format!("{}x{}", w & !1, h & !1),
+            &format!("{}x{}", w - l - r, h - t - b),
             "-i",
             &format!(
                 "{}+{x},{y}",
@@ -213,7 +338,7 @@ impl App {
             ),
         ]);
         if photo {
-            cmd.args(["-frames:v", "1", "-threads", "1"]);
+            cmd.args(["-vf", &restore, "-frames:v", "1", "-threads", "1"]);
             return Ok(cmd);
         }
         let mut audio = vec![];
@@ -235,18 +360,18 @@ impl App {
                 audio.push(self.num(if i == 13 { 17 } else { 18 }, 300)?);
             }
         }
-        let mut filter = String::new();
+        let mut filter = format!("[0:v]{restore}[screen];");
         for (i, gain) in audio.iter().enumerate() {
             filter += &format!("[{}:a]volume={gain}/100[a{i}];", i + 1)
         }
         if audio.len() == 2 {
             filter += "[a0][a1]amix=inputs=2:normalize=0:duration=shortest[m];"
         }
-        let mut video = "0:v".to_string();
+        let mut video = "screen".to_string();
         if self.yes(20) {
             cmd.args(["-f", "v4l2", "-i", &self.v(21)]);
             filter += &format!(
-                "[{}:v]scale={}:-2[cam];[0:v][cam]overlay={}[over];",
+                "[{}:v]scale={}:-2[cam];[screen][cam]overlay={}[over];",
                 audio.len() + 1,
                 self.v(22),
                 match self.v(23).as_str() {
@@ -287,7 +412,7 @@ impl App {
         } else {
             cmd.args(["-crf", &self.v(9), "-preset", &self.v(10)]);
         }
-        cmd.args(["-r", &self.v(6), "-g", &self.v(12)]);
+        cmd.args(["-fps_mode", "cfr", "-r", &self.v(6), "-g", &self.v(12)]);
         Ok(cmd)
     }
     fn elapsed(&self) -> Duration {
@@ -300,9 +425,14 @@ impl App {
     }
     fn begin(&mut self) -> ResultT {
         let mut cmd = self.capture(false)?;
-        let path = self
+        let work = self
             .output
-            .with_extension(format!("part{}.mkv", self.parts.len()));
+            .parent()
+            .unwrap()
+            .join(".camstudio")
+            .join(self.output.file_stem().unwrap());
+        fs::create_dir_all(&work).map_err(err)?;
+        let path = work.join(format!("part{}.mkv", self.parts.len()));
         let log = fs::File::create(self.config.with_extension("log")).map_err(err)?;
         self.job = Some(
             cmd.arg(&path)
@@ -313,10 +443,14 @@ impl App {
         );
         self.parts.push(path);
         self.start = Instant::now();
+        self.show_border()?;
         self.msg.clear();
         Ok(())
     }
     fn halt(&mut self) -> ResultT {
+        for bar in self.borders.drain(..) {
+            unsafe { gtk_widget_destroy(bar) }
+        }
         self.elapsed = self.elapsed();
         if let Some(mut p) = self.job.take() {
             if let Some(mut input) = p.stdin.take() {
@@ -335,7 +469,9 @@ impl App {
             return status;
         }
         let parts = std::mem::take(&mut self.parts);
-        let list = self.output.with_extension("txt");
+        let work = parts[0].parent().unwrap().to_owned();
+        let list = work.join("list.txt");
+        let tmp = work.join(format!("hasil.{}", self.v(7)));
         fs::write(
             &list,
             parts
@@ -347,20 +483,48 @@ impl App {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-v", "error", "-n", "-f", "concat", "-safe", "0", "-i"])
             .arg(&list)
-            .args(["-c", "copy"]);
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+            ]);
         if self.v(7) == "mp4" {
-            cmd.args(["-movflags", "+faststart"]);
+            cmd.args([
+                "-movflags",
+                "+faststart",
+                "-tag:v",
+                if self.v(8).contains("265") || self.v(8).contains("hevc") {
+                    "hvc1"
+                } else {
+                    "avc1"
+                },
+            ]);
         }
-        let result = cmd.arg(&self.output).output().map_err(err)?;
+        let result = cmd.arg(&tmp).output().map_err(err)?;
         if !result.status.success() {
             let _ = fs::write(self.config.with_extension("log"), result.stderr);
             return Err("Gagal menggabungkan • segmen MKV disimpan".into());
         }
+        let info = verify(&tmp, self.yes(13) || self.yes(15)).map_err(|e| {
+            let _ = fs::write(self.config.with_extension("log"), e);
+            "Video gagal diverifikasi • cek log dan .camstudio".to_string()
+        })?;
+        if self.output.exists() {
+            return Err("Nama sudah dipakai • cek .camstudio".into());
+        }
+        fs::rename(&tmp, &self.output).map_err(err)?;
+        self.last = Some(self.output.clone());
         for p in parts {
             let _ = fs::remove_file(p);
         }
         let _ = fs::remove_file(list);
-        self.msg = "Video tersimpan".into();
+        let _ = fs::remove_dir(work);
+        self.msg = format!("Tersimpan • {info}");
         status
     }
     unsafe fn action(&mut self, id: usize) -> ResultT {
@@ -400,6 +564,13 @@ impl App {
                     return Err("Screenshot gagal • lihat log".into());
                 }
                 self.msg = "Screenshot tersimpan".into()
+            }
+            11 => {
+                let path = self
+                    .last
+                    .as_ref()
+                    .ok_or("Belum ada video terverifikasi dalam sesi ini")?;
+                Command::new("xdg-open").arg(path).spawn().map_err(err)?;
             }
             3 => {
                 fs::create_dir_all(&dir).map_err(err)?;
@@ -565,11 +736,70 @@ extern "C" fn tick(_: P) -> i32 {
         1
     }
 }
+fn recover(input: PathBuf) -> ResultT {
+    if !input.is_file() {
+        return Err("Berkas tidak ditemukan".into());
+    }
+    let output = input.with_file_name(format!("CamStudio-pulih-{}.mp4", stamp()));
+    let tmp = output.with_extension("tmp");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "warning", "-n", "-i"])
+        .arg(&input)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&tmp)
+        .status()
+        .map_err(err)?;
+    if !status.success() {
+        return Err("FFmpeg gagal membaca atau mengonversi rekaman. Berkas asli tetap utuh.".into());
+    }
+    let info = verify(&tmp, false)?;
+    if output.exists() {
+        return Err("Nama hasil sudah ada".into());
+    }
+    fs::rename(tmp, &output).map_err(err)?;
+    println!("{} • {info}", output.display());
+    Ok(())
+}
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--recover")) {
+        let result = std::env::args_os()
+            .nth(2)
+            .ok_or_else(|| "Gunakan camstudio --recover BERKAS".to_string())
+            .and_then(|p| recover(p.into()));
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
     unsafe {
+        std::env::set_var("GDK_SCALE", "1");
         gtk_init(nil(), nil());
         let css = gtk_css_provider_new();
-        gtk_css_provider_load_from_data(css,c("window {background:#141923;color:#edf3ff;} label {color:#e2e8f5;} menu, menuitem, treeview, notebook stack, entry, button, notebook, notebook header, combobox button {background:#212937;color:#edf3ff;border-color:#354054;box-shadow:none;text-shadow:none;} button {padding:7px 12px;border-radius:7px;} menuitem:hover, button:hover {background:#394962;} button:disabled label {color:#8792a2;} #rec {background:#d92e48;border-color:#ff5667;font-weight:bold;} #clock {font: bold 16px monospace;color:#7be2d0;} #brand {font:bold 19px sans-serif;} notebook tab:checked {box-shadow:inset 0 -3px #73dfca;} notebook tab {padding:6px;}").as_ptr(),-1,nil());
+        gtk_css_provider_load_from_data(css,c("window#marker {background:#00ff66;min-width:0;min-height:0;border:none;box-shadow:none;} window {background:#141923;color:#edf3ff;} label {color:#e2e8f5;} menu, menuitem, treeview, notebook stack, entry, button, notebook, notebook header, combobox button {background:#212937;color:#edf3ff;border-color:#354054;box-shadow:none;text-shadow:none;} button {padding:7px 12px;border-radius:7px;} menuitem:hover, button:hover {background:#394962;} button:disabled label {color:#8792a2;} #rec {background:#d92e48;border-color:#ff5667;font-weight:bold;} #clock {font: bold 16px monospace;color:#7be2d0;} #brand {font:bold 19px sans-serif;} notebook tab:checked {box-shadow:inset 0 -3px #73dfca;} notebook tab {padding:6px;}").as_ptr(),-1,nil());
         gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), css, 800);
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let config = home.join(".config/camstudio/settings");
@@ -588,6 +818,8 @@ fn main() {
             config,
             job: None,
             parts: vec![],
+            borders: vec![],
+            last: None,
             output: PathBuf::new(),
             start: Instant::now(),
             elapsed: Duration::ZERO,
@@ -645,6 +877,7 @@ fn main() {
                 let msg = label("");
                 pack(bottom, msg, 1);
                 a.labels.push(msg);
+                button(bottom, "Putar", 11);
                 button(bottom, "Folder", 3);
                 button(bottom, "Simpan", 7);
                 button(bottom, "Keluar", 6);
@@ -729,6 +962,7 @@ fn main() {
                     ("Rekam / berhenti", "F12", key),
                     ("Jeda / lanjut", "F11", key),
                     ("Screenshot", "F10", key),
+                    ("Garis hijau saat merekam", "Ya", yn),
                 ],
             ),
         ] {
