@@ -1,0 +1,9 @@
+Package: camstudio
+Version: 1.0.0
+Architecture: amd64
+Maintainer: CamStudio <camstudio@localhost>
+Section: video
+Priority: optional
+Depends: libc6 (>= 2.39), libgtk-3-0t64, libglib2.0-0t64, libx11-6, ffmpeg, pulseaudio-utils, xdg-utils, slop
+Description: Perekam layar X11 dengan panel mini dan kontrol tray
+ Aplikasi desktop Rust untuk merekam layar, mikrofon dan kamera.

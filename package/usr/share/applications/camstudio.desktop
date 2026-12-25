@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=CamStudio
+Comment=Perekam layar dan screenshot
+Exec=camstudio
+Icon=media-record
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
