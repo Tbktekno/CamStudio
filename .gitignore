@@ -1,0 +1,4 @@
+/target/
+/package/usr/bin/
+/package/usr/share/doc/
+*.deb
